@@ -8,8 +8,9 @@ void SPI1_Init(void) {
                     GPIO_CRL_CNF4 | GPIO_CRL_MODE4 |
                     GPIO_CRL_CNF1 | GPIO_CRL_MODE1);
 
-    GPIOA->CRL |= (GPIO_CRL_CNF5_1 | GPIO_CRL_MODE5 |
+    GPIOA->CRL |= (GPIO_CRL_CNF5_1 | GPIO_CRL_MODE5 | 
                    GPIO_CRL_CNF7_1 | GPIO_CRL_MODE7);
+
     GPIOA->CRL |= (GPIO_CRL_MODE4 | GPIO_CRL_MODE1);
 
     GPIOA->ODR |= GPIO_ODR_ODR4;
@@ -22,6 +23,7 @@ void SPI1_Init(void) {
 void SPI1_Write(uint8_t data) {
     while (!(SPI1->SR & SPI_SR_TXE));
     SPI1->DR = data;
+    while (SPI1->SR & SPI_SR_BSY);
 }
 
 uint8_t SPI1_Read(void) {
