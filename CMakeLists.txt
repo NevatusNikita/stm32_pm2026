@@ -53,9 +53,11 @@ set(SOURCE_FILES
     syscalls/syscalls.c
     spi.c
     display.c
+    uart.c
     main.c)
 
 add_executable(${TARGET_NAME} ${SOURCE_FILES})
+target_link_libraries(stm32_template PRIVATE gcc)
 
 # Targets for make firmware in different formats
 set(BIN_TARGET "${EXECUTABLE_OUTPUT_PATH}/${TARGET_NAME}.bin")

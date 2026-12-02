@@ -1,81 +1,184 @@
 #include <stdint.h>
-#include <stm32f10x.h>
-#include "spi.h"
-#include "display.h"
+#include <stdlib.h>
+#include <limits.h>
+#include "uart.h"
 
-volatile uint8_t digit = 0;
+#define INPUT_SIZE 64
 
-static const uint8_t digits_font[10][5] = {
-    {0x3E, 0x51, 0x49, 0x45, 0x3E},
-    {0x00, 0x42, 0x7F, 0x40, 0x00},
-    {0x42, 0x61, 0x51, 0x49, 0x46},
-    {0x21, 0x41, 0x45, 0x4B, 0x31},
-    {0x18, 0x14, 0x12, 0x7F, 0x10},
-    {0x27, 0x45, 0x45, 0x45, 0x39},
-    {0x3C, 0x4A, 0x49, 0x49, 0x30},
-    {0x01, 0x71, 0x09, 0x05, 0x03},
-    {0x36, 0x49, 0x49, 0x49, 0x36},
-    {0x06, 0x49, 0x49, 0x29, 0x1E} 
-};
-
-static void display_set_pos(uint8_t page, uint8_t col) {
-    display_cmd(0xB0 | page);          
-    display_cmd(0x10 | (col >> 4));    
-    display_cmd(0x00 | (col & 0x0F)); 
+static void UART_WriteString(const char *str)
+{
+    while (*str)
+        UART_Write((uint8_t)*str++);
 }
 
-void display_draw_digit(uint8_t num, uint8_t page, uint8_t col) {
-    display_set_pos(page, col);
-    for (int i = 0; i < 5; i++) {
-        display_data(digits_font[num][i]);
+static void UART_WriteInt(int32_t value)
+{
+    char buffer[12];
+    int i = 0;
+
+    if (value < 0) {
+        UART_Write('-');
+        uint32_t magnitude = (uint32_t)(-(value + 1)) + 1U;
+        do { buffer[i++] = '0' + magnitude % 10; magnitude /= 10; } while (magnitude);
+    } else {
+        uint32_t magnitude = (uint32_t)value;
+        do { buffer[i++] = '0' + magnitude % 10; magnitude /= 10; } while (magnitude);
     }
-    display_data(0x00);
+
+    while (i > 0) UART_Write((uint8_t)buffer[--i]);
 }
 
-void TIM1_Init(void) {
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN;
+static void UART_WriteResult(int64_t numerator, int64_t denominator)
+{
+    if (denominator < 0) { numerator = -numerator; denominator = -denominator; }
+    if (numerator < 0)   { UART_Write('-'); numerator = -numerator; }
 
-    RCC->APB2RSTR |= RCC_APB2RSTR_TIM1RST;
-    RCC->APB2RSTR &= ~RCC_APB2RSTR_TIM1RST;
+    int64_t integer_part = numerator / denominator;
+    int64_t remainder    = numerator % denominator;
 
-    TIM1->PSC = 7199;
-    TIM1->ARR = 9999;
+    UART_WriteInt((int32_t)integer_part);
+    if (remainder == 0) return;
 
-    TIM1->DIER |= TIM_DIER_UIE;
-
-    NVIC_ClearPendingIRQ(TIM1_UP_IRQn);
-    NVIC_EnableIRQ(TIM1_UP_IRQn);
-
-    TIM1->CR1 |= TIM_CR1_CEN;
+    UART_Write('.');
+    int64_t decimal_part = (remainder * 100) / denominator;
+    if (decimal_part < 10) UART_Write('0');
+    UART_WriteInt((int32_t)decimal_part);
 }
 
-void TIM1_UP_IRQHandler(void) {
-    if (TIM1->SR & TIM_SR_UIF) {
-        TIM1->SR &= ~TIM_SR_UIF;
 
-        digit++;
-        if (digit > 9) digit = 0;
+static int is_digit(char c) { return c >= '0' && c <= '9'; }
 
-        display_clear();
-        display_draw_digit(digit, 3, 61);
+static int parse_number(const char **str, int32_t *value)
+{
+    int sign = 1;
+    int64_t result = 0;
+
+    if (**str == '-')      { sign = -1; (*str)++; }
+    else if (**str == '+') { (*str)++; }
+
+    if (!is_digit(**str)) return 0;
+
+    while (is_digit(**str)) {
+        result = result * 10 + (**str - '0');
+        if (result > INT32_MAX + 1LL) return 0;
+        (*str)++;
     }
+
+    result *= sign;
+    if (result < INT32_MIN || result > INT32_MAX) return 0;
+
+    *value = (int32_t)result;
+    return 1;
 }
 
-int __attribute((noreturn)) main(void) {
-    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | (1U << 4);
+static int calculate(const char *str)
+{
+    int32_t a, b;
+    char op;
 
-    GPIOC->CRH &= ~(GPIO_CRH_CNF13 | GPIO_CRH_MODE13);
-    GPIOC->CRH |= GPIO_CRH_MODE13_0;
+    const char *p = str;
 
-    SPI1_Init();
-    display_init();
-    display_clear();
+    if (!parse_number(&p, &a)) {
+        UART_WriteString("Error: invalid expression\r\n");
+        return 0;
+    }
 
-    display_draw_digit(0, 3, 61);
+    op = *p++;
+    if (op != '+' && op != '-' && op != '*' && op != '/') {
+        UART_WriteString("Error: invalid expression\r\n");
+        return 0;
+    }
 
-    TIM1_Init();
+    if (!parse_number(&p, &b)) {
+        UART_WriteString("Error: invalid expression\r\n");
+        return 0;
+    }
 
-    while (1) {
-        __NOP();
+    if (*p != '\0') {
+        UART_WriteString("Error: invalid expression\r\n");
+        return 0;
+    }
+
+    int64_t result;
+    switch (op) {
+        case '+': result = (int64_t)a + b; break;
+        case '-': result = (int64_t)a - b; break;
+        case '*': result = (int64_t)a * b; break;
+        case '/':
+            if (b == 0) {
+                UART_WriteString("Error: division by zero\r\n");
+                return 0;
+            }
+            UART_WriteResult(a, b);
+            UART_WriteString("\r\n");
+            return 1;
+        default:
+            UART_WriteString("Error: invalid expression\r\n");
+            return 0;
+    }
+
+    if (result < INT32_MIN || result > INT32_MAX) {
+        UART_WriteString("Error: overflow\r\n");
+        return 0;
+    }
+
+    UART_WriteInt((int32_t)result);
+    UART_WriteString("\r\n");
+    return 1;
+}
+
+int main(void)
+{
+    UART_Init();
+
+    UART_WriteString("\r\n");
+    UART_WriteString("            UART Calculator (STM32)\r\n");
+    UART_WriteString("Введите выражение и закончите его '='.\r\n");
+    UART_WriteString("Примеры:  12+5=   10/4=   7*3=   9-2=\r\n");
+
+    char input[INPUT_SIZE];
+    uint32_t length = 0;
+
+    while (1)
+    {
+        UART_WriteString("> ");
+
+        length = 0;
+        input[0] = '\0';
+
+        while (1)
+        {
+            char c = (char)UART_Read();
+
+            if (c == '\r' || c == '\n')
+                continue;
+
+            if (c == '=') {
+                UART_WriteString("\r\n");
+
+                if (length == 0) {
+                    UART_WriteString("Enter an expression and finish it with '='.\r\n");
+                    UART_WriteString("Example:  12+5=   10/4=   7*3=   9-2=\r\n");
+                } else {
+                    calculate(input);
+                }
+                break;
+            }
+
+            if (c == '\b' || c == 127) {
+                if (length > 0) {
+                    length--;
+                    input[length] = '\0';
+                    UART_WriteString("\b \b");
+                }
+                continue;
+            }
+
+            if (length < INPUT_SIZE - 1) {
+                input[length++] = c;
+                input[length]   = '\0';
+                UART_Write((uint8_t)c);
+            }
+        }
     }
 }
